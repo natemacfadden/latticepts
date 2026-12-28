@@ -237,6 +237,26 @@ static inline int set_bounds(
     return num;
 }
 
+// Count-only helper: the largest K >= 1 such that column 0 shares no row of H
+// with any of columns 1..K, or 0 if column 0 shares a row with column 1.
+//
+// Why: the search fixes components from dim-1 down to 0. If K >= 1, vec[0]'s
+// interval depends only on components above K, so once those are fixed it is
+// the same for every value of vec[1..K]. The subtree below a level-K node then
+// counts as (its count over vec[1..K]) * (vec[0]'s interval length): vec[1]
+// becomes the last searched component, and the vec[0] level (by far the
+// widest; ~97% of all bound computations on Manwe) is never visited.
+static inline int box_enum_indep_depth(const int * restrict H, int dim, int N_hyps)
+{
+    int K = 0;
+    for (int k = 1; k < dim; ++k) {
+        for (int j = 0; j < N_hyps; ++j)
+            if (H[j*dim] != 0 && H[j*dim + k] != 0) return K;
+        K = k;
+    }
+    return K;
+}
+
 // custom Kannan code for lattice vector generation
 int _box_enum_c(
     int32_t * restrict out,
@@ -328,6 +348,11 @@ int _box_enum_c(
         goto end;
     }
 
+    // count-only: vec[0] independent of vec[1..K] (see box_enum_indep_depth)
+    int K = (out == NULL && !primitive && dim >= 2)
+          ? box_enum_indep_depth(H, dim, N_hyps) : 0;
+    long mult = 1;   // vec[0]'s interval length under the current level-K node
+
     // iterate over the stack
     // ----------------------
     int i;
@@ -369,6 +394,37 @@ int _box_enum_c(
             op++;
 
             // kill node
+            sp--;
+            continue;
+        }
+
+        // count-only with vec[0] independent of vec[1..K]: on first entering a
+        // level-K node, components above K are fixed, which fixes vec[0]'s
+        // interval (rows touching vec[0] are zero on columns 1..K, so their
+        // partial sums are complete); read it into mult. The partial-sum
+        // pointer is offset so set_bounds' sp=0 reads this node's sums, and
+        // its outputs go to scratch, not to this level's stack slot.
+        if (K > 0 && i == K && pos == 0) {
+            int32_t t_min, t_len;
+            set_bounds(0, 0, dim, N_hyps, B, H, rhs,
+                       &stack_partial_sum[sp*N_hyps], abssum, &t_min, &t_len);
+            mult = t_len;
+            if (mult == 0) { sp--; continue; }   // empty subtree
+        }
+
+        // ... and vec[1] is then the last searched component: its interval
+        // times mult is this subtree's count. N_nodes counts vec[1]'s values
+        // (the vec[0] level is not visited), so it is below the leaf count.
+        if (K > 0 && i == 1) {
+            long len = stack_val_len[sp];
+            if (*N_nodes + len > max_N_nodes) {
+                op += (max_N_nodes - *N_nodes) * mult;
+                *N_nodes = max_N_nodes + 1;
+                status = -3;
+                goto end;
+            }
+            *N_nodes += len;
+            op += len * mult;
             sp--;
             continue;
         }

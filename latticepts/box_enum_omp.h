@@ -60,7 +60,7 @@ int _box_enum_c_omp(
 // read-only / shared, and the per-node step mirrors box_enum.h's serial loop
 static long enum_branch(
     int32_t * restrict out, long base, long max_N_out,
-    int v0, int dim, int N_hyps, int B, int primitive,
+    int v0, int dim, int N_hyps, int B, int primitive, int K,
     int * restrict H, int * restrict rhs, int64_t * restrict abssum,
     int32_t * restrict vec,
     int32_t * restrict stack_i, int32_t * restrict stack_pos,
@@ -86,6 +86,19 @@ static long enum_branch(
                    abssum, stack_val_min, stack_val_len) == 0)
         return 0;
 
+    // count-only, vec[0] independent of vec[1..K] (see box_enum.h). K is
+    // passed in as 0 unless counting; dim == 2 needs nothing extra (vec[1] is
+    // the pinned top component, vec[0] the last-component shortcut below)
+    if (dim == 2) K = 0;
+    long mult = 1;
+    if (K == dim - 1) {     // vec[0] shares no row with anything: fixed now
+        int32_t t_min, t_len;
+        set_bounds(0, 0, dim, N_hyps, B, H, rhs, &stack_partial_sum[1*N_hyps],
+                   abssum, &t_min, &t_len);
+        mult = t_len;
+        if (mult == 0) return 0;
+    }
+
     while (sp >= 1) {
         int i = stack_i[sp], pos = stack_pos[sp];
         if (i == -1) {
@@ -103,6 +116,17 @@ static long enum_branch(
                 if (gi < max_N_out) memcpy(&out[gi*dim], vec, dim * sizeof(int32_t));
             }
             cnt++; sp--; continue;
+        }
+        if (K > 0 && K < dim - 1 && i == K && pos == 0) {
+            int32_t t_min, t_len;
+            set_bounds(0, 0, dim, N_hyps, B, H, rhs,
+                       &stack_partial_sum[sp*N_hyps], abssum, &t_min, &t_len);
+            mult = t_len;
+            if (mult == 0) { sp--; continue; }
+        }
+        if (K > 0 && i == 1) {
+            long len = stack_val_len[sp];
+            *nodes += len; cnt += len * mult; sp--; continue;
         }
         // count-only, last component: tally the exact interval instead of
         // visiting each leaf; nodes still counts them (mirrors box_enum.h)
@@ -177,6 +201,11 @@ int _box_enum_c_omp(
                                max_N_out, max_N_nodes, primitive);
     }
 
+    // vec[0] independent of vec[1..K] (see box_enum.h): used by Pass 1, which
+    // only counts, also when materializing; Pass 2 writes every point, so it
+    // runs with K = 0
+    int K = (!primitive && dim >= 2) ? box_enum_indep_depth(H, dim, N_hyps) : 0;
+
     // ---- Pass 1: count every branch (the whole job when out == NULL) ----
     long total = 0, nodes = 0;
     #pragma omp parallel reduction(+:total) reduction(+:nodes)
@@ -190,7 +219,7 @@ int _box_enum_c_omp(
         #pragma omp for schedule(dynamic, 1)
         for (int b = 0; b < len0; b++) {
             long nb = 0;
-            long c = enum_branch(NULL, 0, 0, min0 + b, dim, N_hyps, B, primitive,
+            long c = enum_branch(NULL, 0, 0, min0 + b, dim, N_hyps, B, primitive, K,
                                  H, rhs, abssum, t_vec, t_si, t_sp,
                                  t_vmin, t_vlen, t_ps, &nb);
             if (cnt != NULL) cnt[b] = c;
@@ -214,7 +243,7 @@ int _box_enum_c_omp(
             for (int b = 0; b < len0; b++) {
                 long nb = 0;   // nodes already counted in Pass 1; don't double-count
                 enum_branch(out, cnt[b], max_N_out, min0 + b, dim, N_hyps, B,
-                            primitive, H, rhs, abssum, t_vec, t_si, t_sp,
+                            primitive, 0, H, rhs, abssum, t_vec, t_si, t_sp,
                             t_vmin, t_vlen, t_ps, &nb);
             }
         }

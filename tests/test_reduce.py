@@ -176,3 +176,64 @@ def test_reduce_linprog_fallback_matches(seed, monkeypatch):
     slow = red.reduce_rows(H, rhs, 4)
     assert _brute_force(fast[0], 4, fast[1]) == _brute_force(slow[0], 4, slow[1]) \
         == _brute_force(H, 4, rhs)
+
+
+# --- count-only product shortcut (last component independent) ----------------
+
+def _sparse_random(seed, dim, n_rows):
+    """Sparse rows (1-2 nonzeros), so the last searched component often shares
+    no row with the next ones and the product shortcut fires."""
+    rng = np.random.default_rng(seed)
+    H = np.zeros((n_rows, dim), dtype=np.int32)
+    for j in range(n_rows):
+        cols = rng.choice(dim, size=int(rng.integers(1, 3)), replace=False)
+        H[j, cols] = rng.choice([-3, -2, -1, 1, 2, 3], size=len(cols))
+    rhs = rng.integers(-5, 2, size=n_rows).astype(np.int32)
+    return H, rhs
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_count_product_shortcut_vs_brute_force(seed):
+    dim = 2 + seed % 4
+    B = 3
+    H, rhs = _sparse_random(300 + seed, dim, 2 + seed % 5)
+    ref = len(_brute_force(H, B, rhs))
+    for parallel in (False, True):
+        c, status, _ = box_enum(B, H, rhs, 1, max_N_nodes=BIG, count_only=True,
+                                parallel=parallel, reduce_rows=False)
+        assert (c, status) == (ref, 0)
+        pts, status, _ = box_enum(B, H, rhs, 10**6, max_N_nodes=BIG,
+                                  parallel=parallel, reduce_rows=False)
+        assert (len(pts), status) == (ref, 0)
+
+
+@pytest.mark.parametrize("dim", [1, 2, 3, 5])
+def test_count_product_shortcut_fully_independent(dim):
+    """Box-like constraints only (every column alone): K = dim - 1."""
+    H = np.vstack([np.eye(dim, dtype=np.int32), -np.eye(dim, dtype=np.int32)])
+    rhs = np.array([-1] * dim + [-2] * dim, dtype=np.int32)  # -1 <= x <= 2
+    for parallel in (False, True):
+        c, status, _ = box_enum(4, H, rhs, 1, count_only=True,
+                                parallel=parallel, reduce_rows=False)
+        assert (c, status) == (4 ** dim, 0)
+
+
+@pytest.mark.parametrize("B", [5, 12, 20])
+def test_manwe_reduced_count_matches_full(B):
+    """Manwe's reduced rows trigger the product shortcut (its last two
+    searched columns share no row); counts must match the full system."""
+    H = np.ascontiguousarray(H_MANWE, dtype=np.int32)
+    ref = box_enum(B, H, 1, 1, max_N_nodes=BIG, count_only=True,
+                   parallel=False, reduce_rows=False)[0]
+    Hr, rr = reduce_rows(H, np.full(len(H), 1, dtype=np.int32), B)
+    for parallel in (False, True):
+        c, status, _ = box_enum(B, np.ascontiguousarray(Hr), rr, 1,
+                                max_N_nodes=BIG, count_only=True,
+                                parallel=parallel, reduce_rows=False)
+        assert (c, status) == (ref, 0)
+    if B <= 12:   # materialize path (Pass 1 uses the shortcut in parallel)
+        for parallel in (False, True):
+            pts, status, _ = box_enum(B, np.ascontiguousarray(Hr), rr, 10**7,
+                                      max_N_nodes=BIG, parallel=parallel,
+                                      reduce_rows=False)
+            assert (len(pts), status) == (ref, 0)
