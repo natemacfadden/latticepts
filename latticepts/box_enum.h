@@ -257,6 +257,35 @@ static inline int box_enum_indep_depth(const int * restrict H, int dim, int N_hy
     return K;
 }
 
+// Count-only helper: is_mult[i] = 1 if column i (i >= 1) shares no row of H
+// with any column below it. Returns whether any level is one.
+//
+// Why: the search fixes components from dim-1 down to 0. Such a component's
+// interval is exact once the components above it are fixed (its rows have no
+// unfixed columns below it), and its value enters no later bound (rows with a
+// nonzero below i are zero at i). So in count mode its level need not branch:
+// the subtree's count is its interval length times the count of the search
+// below with vec[i] left out. (box_enum.pyx orders columns so that such
+// components come right after the last component they share a row with, which
+// is where they are cheapest.)
+static inline int box_enum_mult_levels(const int * restrict H, int dim,
+                                       int N_hyps, int8_t * restrict is_mult)
+{
+    int any = 0;
+    is_mult[0] = 0;   // vec[0] has its own last-component shortcut
+    for (int i = 1; i < dim; ++i) {
+        int shares = 0;
+        for (int j = 0; j < N_hyps && !shares; ++j) {
+            if (H[j*dim + i] == 0) continue;
+            for (int k = 0; k < i; ++k)
+                if (H[j*dim + k] != 0) { shares = 1; break; }
+        }
+        is_mult[i] = !shares;
+        any |= !shares;
+    }
+    return any;
+}
+
 // custom Kannan code for lattice vector generation
 int _box_enum_c(
     int32_t * restrict out,
@@ -301,6 +330,11 @@ int _box_enum_c(
 
     int32_t stack_val_len[dim+1];
     int32_t stack_val_min[dim+1];
+    // count-only: product of the interval lengths of the multiplier levels
+    // (see box_enum_mult_levels) above this depth; 1 when none
+    uint64_t stack_mult[dim+1];
+    stack_mult[0] = 1;
+    int8_t is_mult[dim];   // filled below, before the search loop
 
     int64_t stack_partial_sum[N_hyps*(dim+1)];
     memset(stack_partial_sum, 0, sizeof(stack_partial_sum));
@@ -351,7 +385,11 @@ int _box_enum_c(
     // count-only: vec[0] independent of vec[1..K] (see box_enum_indep_depth)
     int K = (out == NULL && !primitive && dim >= 2)
           ? box_enum_indep_depth(H, dim, N_hyps) : 0;
-    long mult = 1;   // vec[0]'s interval length under the current level-K node
+    long x0len = 1;  // vec[0]'s interval length under the current level-K node
+
+    // count-only: levels that need not branch (see box_enum_mult_levels)
+    int any_mult = (out == NULL && !primitive && dim >= 2)
+                 ? box_enum_mult_levels(H, dim, N_hyps, is_mult) : 0;
 
     // iterate over the stack
     // ----------------------
@@ -401,31 +439,52 @@ int _box_enum_c(
         // count-only with vec[0] independent of vec[1..K]: on first entering a
         // level-K node, components above K are fixed, which fixes vec[0]'s
         // interval (rows touching vec[0] are zero on columns 1..K, so their
-        // partial sums are complete); read it into mult. The partial-sum
+        // partial sums are complete); read it into x0len. The partial-sum
         // pointer is offset so set_bounds' sp=0 reads this node's sums, and
         // its outputs go to scratch, not to this level's stack slot.
         if (K > 0 && i == K && pos == 0) {
             int32_t t_min, t_len;
             set_bounds(0, 0, dim, N_hyps, B, H, rhs,
                        &stack_partial_sum[sp*N_hyps], abssum, &t_min, &t_len);
-            mult = t_len;
-            if (mult == 0) { sp--; continue; }   // empty subtree
+            x0len = t_len;
+            if (x0len == 0) { sp--; continue; }   // empty subtree
         }
 
         // ... and vec[1] is then the last searched component: its interval
-        // times mult is this subtree's count. N_nodes counts vec[1]'s values
+        // times x0len (times the multipliers above) is this subtree's count. N_nodes counts vec[1]'s values
         // (the vec[0] level is not visited), so it is below the leaf count.
         if (K > 0 && i == 1) {
             long len = stack_val_len[sp];
             if (*N_nodes + len > max_N_nodes) {
-                op += (max_N_nodes - *N_nodes) * mult;
+                op += (max_N_nodes - *N_nodes) * x0len * (long)stack_mult[sp];
                 *N_nodes = max_N_nodes + 1;
                 status = -3;
                 goto end;
             }
             *N_nodes += len;
-            op += len * mult;
+            op += len * x0len * (long)stack_mult[sp];
             sp--;
+            continue;
+        }
+
+        // count-only, multiplier level (see box_enum_mult_levels): do not
+        // branch; push one child that skips vec[i], carrying the interval
+        // length in stack_mult. Partial sums pass through unchanged: rows
+        // touching vec[i] are never read below this level.
+        if (any_mult && is_mult[i] && pos == 0) {
+            long len = stack_val_len[sp];
+            stack_pos[sp] = len;           // done once the child pops
+            if (len == 0) { sp--; continue; }
+            sp += 1;
+            (*N_nodes)++;
+            if (*N_nodes > max_N_nodes) { status = -3; goto end; }
+            stack_i[sp] = i-1;
+            stack_pos[sp] = 0;
+            stack_mult[sp] = stack_mult[sp-1] * (uint64_t)len;
+            memcpy(&stack_partial_sum[sp*N_hyps],
+                   &stack_partial_sum[(sp-1)*N_hyps], N_hyps * sizeof(int64_t));
+            set_bounds(sp, i-1, dim, N_hyps, B, H, rhs, stack_partial_sum,
+                       abssum, stack_val_min, stack_val_len);
             continue;
         }
 
@@ -437,13 +496,13 @@ int _box_enum_c(
         if (i == 0 && out == NULL && !primitive) {
             long len = stack_val_len[sp];
             if (*N_nodes + len > max_N_nodes) {
-                op += max_N_nodes - *N_nodes;
+                op += (max_N_nodes - *N_nodes) * (long)stack_mult[sp];
                 *N_nodes = max_N_nodes + 1;
                 status = -3;
                 goto end;
             }
             *N_nodes += len;
-            op += len;
+            op += len * (long)stack_mult[sp];
             sp--;
             continue;
         }
@@ -474,6 +533,7 @@ int _box_enum_c(
         }
         stack_i[sp]       = i-1;
         stack_pos[sp]     = 0;
+        stack_mult[sp]    = stack_mult[sp-1];
 
         // update the partial sums
         for (int j = 0; j<N_hyps; ++j) {

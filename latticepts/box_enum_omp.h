@@ -61,6 +61,7 @@ int _box_enum_c_omp(
 static long enum_branch(
     int32_t * restrict out, long base, long max_N_out,
     int v0, int dim, int N_hyps, int B, int primitive, int K,
+    const int8_t * restrict is_mult, uint64_t * restrict stack_mult,
     int * restrict H, int * restrict rhs, int64_t * restrict abssum,
     int32_t * restrict vec,
     int32_t * restrict stack_i, int32_t * restrict stack_pos,
@@ -90,14 +91,15 @@ static long enum_branch(
     // passed in as 0 unless counting; dim == 2 needs nothing extra (vec[1] is
     // the pinned top component, vec[0] the last-component shortcut below)
     if (dim == 2) K = 0;
-    long mult = 1;
+    long x0len = 1;
     if (K == dim - 1) {     // vec[0] shares no row with anything: fixed now
         int32_t t_min, t_len;
         set_bounds(0, 0, dim, N_hyps, B, H, rhs, &stack_partial_sum[1*N_hyps],
                    abssum, &t_min, &t_len);
-        mult = t_len;
-        if (mult == 0) return 0;
+        x0len = t_len;
+        if (x0len == 0) return 0;
     }
+    stack_mult[1] = 1;     // multiplier levels (is_mult; NULL when off)
 
     while (sp >= 1) {
         int i = stack_i[sp], pos = stack_pos[sp];
@@ -121,18 +123,34 @@ static long enum_branch(
             int32_t t_min, t_len;
             set_bounds(0, 0, dim, N_hyps, B, H, rhs,
                        &stack_partial_sum[sp*N_hyps], abssum, &t_min, &t_len);
-            mult = t_len;
-            if (mult == 0) { sp--; continue; }
+            x0len = t_len;
+            if (x0len == 0) { sp--; continue; }
         }
         if (K > 0 && i == 1) {
             long len = stack_val_len[sp];
-            *nodes += len; cnt += len * mult; sp--; continue;
+            *nodes += len; cnt += len * x0len * (long)stack_mult[sp];
+            sp--; continue;
+        }
+        if (is_mult != NULL && i > 0 && is_mult[i] && pos == 0) {
+            long len = stack_val_len[sp];
+            stack_pos[sp] = len;
+            if (len == 0) { sp--; continue; }
+            sp += 1;
+            (*nodes)++;
+            stack_i[sp] = i - 1;
+            stack_pos[sp] = 0;
+            stack_mult[sp] = stack_mult[sp-1] * (uint64_t)len;
+            memcpy(&stack_partial_sum[sp*N_hyps],
+                   &stack_partial_sum[(sp-1)*N_hyps], N_hyps * sizeof(int64_t));
+            set_bounds(sp, i-1, dim, N_hyps, B, H, rhs, stack_partial_sum,
+                       abssum, stack_val_min, stack_val_len);
+            continue;
         }
         // count-only, last component: tally the exact interval instead of
         // visiting each leaf; nodes still counts them (mirrors box_enum.h)
         if (i == 0 && out == NULL && !primitive) {
             long len = stack_val_len[sp];
-            *nodes += len; cnt += len; sp--; continue;
+            *nodes += len; cnt += len * (long)stack_mult[sp]; sp--; continue;
         }
         if (pos == stack_val_len[sp]) { sp--; continue; }
         int veci = stack_val_min[sp] + pos;
@@ -142,6 +160,7 @@ static long enum_branch(
         (*nodes)++;
         stack_i[sp] = i - 1;
         stack_pos[sp] = 0;
+        stack_mult[sp] = stack_mult[sp-1];
         for (int j = 0; j < N_hyps; ++j) {
             int64_t prev = stack_partial_sum[(sp-1)*N_hyps + j];
             stack_partial_sum[sp*N_hyps + j] = prev + (int64_t)H[j*dim + i] * (int64_t)veci;
@@ -205,6 +224,11 @@ int _box_enum_c_omp(
     // only counts, also when materializing; Pass 2 writes every point, so it
     // runs with K = 0
     int K = (!primitive && dim >= 2) ? box_enum_indep_depth(H, dim, N_hyps) : 0;
+    // multiplier levels (box_enum.h): Pass 1 only, like K
+    int8_t is_mult_buf[dim];
+    const int8_t *is_mult = (!primitive && dim >= 2
+                             && box_enum_mult_levels(H, dim, N_hyps, is_mult_buf))
+                          ? is_mult_buf : NULL;
 
     // ---- Pass 1: count every branch (the whole job when out == NULL) ----
     long total = 0, nodes = 0;
@@ -213,6 +237,7 @@ int _box_enum_c_omp(
         int32_t t_vec[dim];
         int32_t t_si[dim+1], t_sp[dim+1], t_vmin[dim+1], t_vlen[dim+1];
         int64_t t_ps[N_hyps*(dim+1)];
+        uint64_t t_mult[dim+1];
         // dynamic,1 won a schedule sweep on the Manwe count and materialize; fine
         // chunks matter here -- adjacent branches have correlated cost, so coarse
         // or guided schedules imbalance badly (2-3x slower in the sweep)
@@ -220,6 +245,7 @@ int _box_enum_c_omp(
         for (int b = 0; b < len0; b++) {
             long nb = 0;
             long c = enum_branch(NULL, 0, 0, min0 + b, dim, N_hyps, B, primitive, K,
+                                 is_mult, t_mult,
                                  H, rhs, abssum, t_vec, t_si, t_sp,
                                  t_vmin, t_vlen, t_ps, &nb);
             if (cnt != NULL) cnt[b] = c;
@@ -239,11 +265,12 @@ int _box_enum_c_omp(
             int32_t t_vec[dim];
             int32_t t_si[dim+1], t_sp[dim+1], t_vmin[dim+1], t_vlen[dim+1];
             int64_t t_ps[N_hyps*(dim+1)];
+            uint64_t t_mult[dim+1];
             #pragma omp for schedule(dynamic, 1)
             for (int b = 0; b < len0; b++) {
                 long nb = 0;   // nodes already counted in Pass 1; don't double-count
                 enum_branch(out, cnt[b], max_N_out, min0 + b, dim, N_hyps, B,
-                            primitive, 0, H, rhs, abssum, t_vec, t_si, t_sp,
+                            primitive, 0, NULL, t_mult, H, rhs, abssum, t_vec, t_si, t_sp,
                             t_vmin, t_vlen, t_ps, &nb);
             }
         }

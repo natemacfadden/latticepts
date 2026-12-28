@@ -27,8 +27,6 @@ from latticepts._reduce import reduce_rows
 from conftest import _sort_rows, _brute_force
 from test_manwe import H as H_MANWE
 
-pytest.importorskip("scipy")
-
 BIG = 10**12
 
 
@@ -165,17 +163,48 @@ def test_dim1_count():
         assert (c, status) == (6, 0)
 
 
-@pytest.mark.parametrize("seed", range(8))
-def test_reduce_linprog_fallback_matches(seed, monkeypatch):
-    """Without HiGHS bindings the linprog loop runs; same integer points."""
-    import latticepts._reduce as red
-    dim = 2 + seed % 3
+def _linprog_reduce(H, rhs, B):
+    """Independent oracle: the same greedy test with scipy's linprog, keeping
+    rows whose LP minimum is not clearly above rhs - 1."""
+    from scipy.optimize import linprog
+    kept = [r for r in range(len(H)) if -B * np.abs(H[r]).sum() < rhs[r]]
+    i = 0
+    while i < len(kept):
+        r = kept[i]
+        others = kept[:i] + kept[i+1:]
+        res = linprog(H[r].astype(float),
+                      A_ub=-H[others].astype(float) if others else None,
+                      b_ub=-rhs[others].astype(float) if others else None,
+                      bounds=[(-B, B)] * H.shape[1], method="highs")
+        if res.status == 0 and res.fun > rhs[r] - 0.5:
+            kept.pop(i)
+        else:
+            i += 1
+    return kept
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_reduce_matches_linprog_oracle(seed):
+    """The C certificate reduction removes the same rows as an independent
+    linprog reduction (both greedy in row order), and keeps the points."""
+    pytest.importorskip("scipy")
+    dim = 2 + seed % 4
     H, rhs = _random_redundant(200 + seed, dim, 5)
-    fast = red.reduce_rows(H, rhs, 4)
-    monkeypatch.setattr(red, "_highs_class", lambda: None)
-    slow = red.reduce_rows(H, rhs, 4)
-    assert _brute_force(fast[0], 4, fast[1]) == _brute_force(slow[0], 4, slow[1]) \
-        == _brute_force(H, 4, rhs)
+    Hc, rc = reduce_rows(H, rhs, 4)
+    kept = _linprog_reduce(H.astype(np.int64), rhs.astype(np.int64), 4)
+    assert len(Hc) == len(kept)
+    assert _brute_force(Hc, 4, rc) == _brute_force(H, 4, rhs)
+
+
+def test_reduce_manwe_matches_linprog_oracle():
+    pytest.importorskip("scipy")
+    H = np.ascontiguousarray(H_MANWE, dtype=np.int32)
+    for rhs_val in (-1, 0, 1):
+        rhs = np.full(len(H), rhs_val, dtype=np.int32)
+        for B in (5, 30):
+            Hc, _ = reduce_rows(H, rhs, B)
+            assert len(Hc) == len(_linprog_reduce(H.astype(np.int64),
+                                                  rhs.astype(np.int64), B))
 
 
 # --- count-only product shortcut (last component independent) ----------------

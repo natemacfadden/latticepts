@@ -3,7 +3,7 @@
 
 # import C types
 # --------------
-from libc.stdint cimport int32_t
+from libc.stdint cimport int32_t, int8_t
 from libc.stdlib cimport malloc, free
 import numpy as np
 
@@ -29,6 +29,10 @@ cdef extern from "box_enum_omp.h":
         int primitive
     )
 
+cdef extern from "reduce_rows.h":
+    int reduce_rows_c(const int * H, const int * rhs, int m, int d, int B,
+                      int8_t * keep) nogil
+
 cdef extern from "box_enum.h":
     int _box_enum_c(
         int32_t * out,
@@ -47,12 +51,11 @@ cdef extern from "box_enum.h":
 # Python-exposed wrapper
 # ----------------------
 # Size of the trial search box_enum runs before reducing rows, in nodes. Picked
-# so the trial costs about what the reduction does: one warm-started HiGHS
-# re-solve per row at ~80 us, against ~0.6 ns per row per node in the kernel
-# (both scale with the row count, so the ratio is a constant). A problem that
-# needs the reduction then wastes at most about that much on the trial; one
-# that finishes within it never pays for the LPs.
-_TRIAL_NODES = 150_000
+# so the trial costs about what the reduction does (Manwe: ~0.1-0.2 ms for 73
+# rows in 7D, against ~40 ns per node on the full rows). A problem that needs
+# the reduction then wastes at most about that much on the trial; one that
+# finishes within it never pays for the LPs.
+_TRIAL_NODES = 5_000
 
 
 def box_enum(B, H, rhs, max_N_out, max_N_nodes=-1, count_only=False,
@@ -103,6 +106,61 @@ def box_enum(B, H, rhs, max_N_out, max_N_nodes=-1, count_only=False,
 
     return _box_enum_raw(B, H, rhs, max_N_out, max_N_nodes, count_only,
                          primitive, parallel)
+
+
+def _reduce_rows_mask(H, rhs, int B, keep):
+    """
+    Run reduce_rows_c (reduce_rows.h) on int32 ``H`` (m x d) and ``rhs`` (m),
+    updating the int8 mask ``keep`` in place. Returns its status code.
+    """
+    cdef int[:, ::1] Hv = np.ascontiguousarray(H, dtype=np.int32)
+    cdef int[::1] rv = np.ascontiguousarray(rhs, dtype=np.int32)
+    cdef int8_t[::1] kv = keep
+    cdef int m = Hv.shape[0], d = Hv.shape[1]
+    if m == 0 or d == 0:
+        return 0
+    cdef int st
+    with nogil:
+        st = reduce_rows_c(&Hv[0, 0], &rv[0], m, d, B, &kv[0])
+    return st
+
+
+def _pull_forward(H_np, sort_inds):
+    """
+    Count-only column order. The kernel searches columns from the last to the
+    first of ``sort_inds``. Keep that order, but move each column to just after
+    the last column it shares a row of H with (as soon as all of them have been
+    searched). Such a column then shares no row with anything searched after
+    it, so the kernel treats its level as a multiplier and does not branch on
+    it (see box_enum_mult_levels in box_enum.h). Columns already in that
+    position stay put; the order of the others is unchanged.
+    """
+    nz = np.asarray(H_np) != 0
+    dim = nz.shape[1]
+    shares = (nz.T.astype(np.int64) @ nz.astype(np.int64)) > 0
+    np.fill_diagonal(shares, False)
+    partners = [set(np.flatnonzero(shares[c])) for c in range(dim)]
+
+    base = [int(c) for c in sort_inds[::-1]]      # search order, first first
+    placed, done = [], set()
+
+    def pull():
+        moved = True
+        while moved:
+            moved = False
+            for w in base:
+                if w not in done and partners[w] <= done:
+                    placed.append(w)
+                    done.add(w)
+                    moved = True
+
+    pull()                     # columns with no partners at all go first
+    for c in base:
+        if c not in done:
+            placed.append(c)
+            done.add(c)
+            pull()
+    return np.array(placed[::-1], dtype=sort_inds.dtype)
 
 
 def _box_enum_raw(B: int,
@@ -234,6 +292,8 @@ def _box_enum_raw(B: int,
     H_np = np.asarray(H)
     col_l1_norm  = np.sum(np.abs(H_np), axis=0)
     sort_inds    = np.argsort(col_l1_norm)
+    if count_only and not primitive:
+        sort_inds = _pull_forward(H_np, sort_inds)
     undo_sort_np = np.argsort(sort_inds).astype(np.int32)
     H_np = H_np[:, sort_inds]
     H_np = np.ascontiguousarray(H_np, dtype=np.int32)
