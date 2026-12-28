@@ -373,6 +373,25 @@ int _box_enum_c(
             continue;
         }
 
+        // count-only, last component: every value in its interval is a point
+        // (set_bounds made the interval exact), so tally the interval instead
+        // of visiting each leaf. N_nodes still counts those leaves, and the
+        // max_N_nodes cutoff falls where the leaf-by-leaf loop would put it.
+        // (We only ever arrive here with pos == 0: the level is popped at once.)
+        if (i == 0 && out == NULL && !primitive) {
+            long len = stack_val_len[sp];
+            if (*N_nodes + len > max_N_nodes) {
+                op += max_N_nodes - *N_nodes;
+                *N_nodes = max_N_nodes + 1;
+                status = -3;
+                goto end;
+            }
+            *N_nodes += len;
+            op += len;
+            sp--;
+            continue;
+        }
+
         // check if we exhausted values for this component
         if (pos == stack_val_len[sp]) {
             sp--;

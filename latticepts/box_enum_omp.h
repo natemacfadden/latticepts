@@ -104,6 +104,12 @@ static long enum_branch(
             }
             cnt++; sp--; continue;
         }
+        // count-only, last component: tally the exact interval instead of
+        // visiting each leaf; nodes still counts them (mirrors box_enum.h)
+        if (i == 0 && out == NULL && !primitive) {
+            long len = stack_val_len[sp];
+            *nodes += len; cnt += len; sp--; continue;
+        }
         if (pos == stack_val_len[sp]) { sp--; continue; }
         int veci = stack_val_min[sp] + pos;
         vec[i] = veci;

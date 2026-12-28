@@ -46,7 +46,66 @@ cdef extern from "box_enum.h":
 
 # Python-exposed wrapper
 # ----------------------
-def box_enum(B: int,
+# Size of the trial search box_enum runs before reducing rows, in nodes. Picked
+# so the trial costs about what the reduction does: one warm-started HiGHS
+# re-solve per row at ~80 us, against ~0.6 ns per row per node in the kernel
+# (both scale with the row count, so the ratio is a constant). A problem that
+# needs the reduction then wastes at most about that much on the trial; one
+# that finishes within it never pays for the LPs.
+_TRIAL_NODES = 150_000
+
+
+def box_enum(B, H, rhs, max_N_out, max_N_nodes=-1, count_only=False,
+             primitive=False, parallel=True, reduce_rows=None) -> tuple:
+    """
+    Enumerate lattice points ``vec`` obeying ``H @ vec >= rhs`` and
+    ``|vec_i| <= B`` using Kannan's algorithm.
+
+    Before a large search, rows of ``H`` that cannot change the result inside
+    the box are removed (see ``latticepts._reduce``; needs scipy, else
+    skipped). The kernel checks every row at every node, so this can be a large
+    speedup on inputs with many redundant rows. The returned points and count
+    are unchanged; ``N_nodes`` is that of the search actually run.
+
+    Parameters
+    ----------
+    B, H, rhs, max_N_out, max_N_nodes, count_only, primitive, parallel
+        See ``_box_enum_raw`` below.
+    reduce_rows : bool or None, optional
+        True: always remove redundant rows first. False: never. None (default):
+        first run a serial search capped at ``_TRIAL_NODES`` nodes; if that
+        finishes, return its result, else remove redundant rows and search
+        again. Small problems therefore never pay for the reduction's LPs.
+
+    Returns
+    -------
+    (out, status, N_nodes)
+        See ``_box_enum_raw``.
+    """
+    if reduce_rows is None:
+        n_rows = np.shape(H)[0] if np.ndim(H) == 2 else 0
+        if n_rows > 1 and (max_N_nodes == -1 or max_N_nodes > _TRIAL_NODES):
+            # serial: the parallel path does not stop at max_N_nodes
+            res = _box_enum_raw(B, H, rhs, max_N_out, _TRIAL_NODES,
+                                count_only, primitive, False)
+            if res[1] != -3:
+                return res
+            reduce_rows = True
+        else:
+            reduce_rows = False
+
+    if reduce_rows:
+        from ._reduce import reduce_rows as _reduce
+        H_np = np.asarray(H)
+        if np.ndim(rhs) == 0:
+            rhs = np.full(H_np.shape[0], rhs, dtype=np.int32)
+        H, rhs = _reduce(H_np, np.asarray(rhs), B)
+
+    return _box_enum_raw(B, H, rhs, max_N_out, max_N_nodes, count_only,
+                         primitive, parallel)
+
+
+def _box_enum_raw(B: int,
                 int[:, ::1] H,
                 rhs,
                 long max_N_out,
@@ -56,7 +115,7 @@ def box_enum(B: int,
                 bint parallel = True) -> tuple:
     """
     Enumerate lattice points ``vec`` obeying ``H @ vec >= rhs`` and
-    ``|vec_i| <= B`` using Kannan's algorithm.
+    ``|vec_i| <= B`` using Kannan's algorithm, with ``H`` as given.
 
     Columns of ``H`` are internally sorted by L1 norm (strictest constraints
     first) before calling the C kernel, then the output is un-sorted before
